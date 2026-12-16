@@ -1,37 +1,36 @@
 #version 330 compatibility
-/* RENDERTARGETS: 0 */
-
-#define RAIN_FOG // Mist in rain and after the storm
-#define FOG_AMOUNT 0.78 // [0.00 0.25 0.50 0.78 1.00] More fog at higher values
-#define RAIN_COLOR_GRADE // Light cool tint and desaturation only in rain
-#define SUNBEAM_SAMPLES 8 // [0 4 8 12] Samples used to light the mist
-
-#include "/lib/weather.glsl"
+#include "/lib/exposure.glsl"
+#include "/lib/drips.glsl"
+#include "/lib/atmosphere.glsl"
 #include "/lib/cloud_lighting.glsl"
 #include "/lib/local_lighting.glsl"
 #include "/lib/cave_lighting.glsl"
 #include "/lib/underwater_lighting.glsl"
+/* RENDERTARGETS: 0 */
+
 
 uniform sampler2D colortex0;
 uniform sampler2D depthtex0;
-uniform mat4 gbufferProjectionInverse;
-uniform vec3 fogColor;
-uniform ivec2 eyeBrightnessSmooth;
-#if defined(CAVE_LIGHTING) || defined(UNDERWATER_LIGHTING)
 uniform sampler2D colortex2;
-uniform sampler2D colortex3;
+#if defined(CAVE_LIGHTING) || defined(UNDERWATER_LIGHTING)
+uniform sampler2D colortex6;
 #endif
 #ifdef UNDERWATER_LIGHTING
 uniform sampler2D colortex4;
 uniform sampler2D depthtex1;
 #endif
+uniform mat4 gbufferProjectionInverse;
+
+uniform int biome_precipitation;
+uniform ivec2 eyeBrightnessSmooth;
 
 in vec2 uv;
 layout(location = 0) out vec4 outColor;
 
 vec3 viewPosition(vec2 tex, float depth) {
-	vec4 h = gbufferProjectionInverse * vec4(tex * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-	return h.xyz / h.w;
+	vec4 h = gbufferProjectionInverse * vec4(tex * 2.0 - 1.0,
+                                                depth * 2.0 - 1.0, 1.0);
+    return h.xyz / max(abs(h.w), 0.00001) * sign(h.w);
 }
 
 #ifdef UNDERWATER_LIGHTING
@@ -48,10 +47,10 @@ vec3 waterView(vec3 scene) {
 		                                  : groundDepth > surfaceDepth && sceneDepth >= surfaceDepth - 0.000002;
 		if (underwaterGround && groundDepth < 1.0) {
 			vec3 ground = viewPosition(uv, groundDepth);
-			vec4 terrain = texture(colortex3, uv);
+			vec4 terrain = texture(colortex6, uv);
 			vec4 normalAndDepth = texture(colortex2, uv);
-			if (terrain.a > 0.5 && matchesTerrainDepth(ground.z, normalAndDepth.a)) {
-				float sky = unpackLightLevels(terrain.g).y;
+			if (terrain.g > 0.5 && matchesTerrainDepth(ground.z, normalAndDepth.a)) {
+				float sky = unpackLightLevels(terrain.r).y;
 				vec3 worldPos = weatherWorldPosition(ground);
 				float waterColumn;
 				if (submerged) {
@@ -78,159 +77,199 @@ vec3 waterView(vec3 scene) {
 }
 #endif
 
-#if defined(STORM_FRONTS) && defined(RAIN_FOG)
-float stormCurtain(vec3 origin, vec3 ray, float distanceToPixel) {
-	const int steps = 8;
-	float top = 192.0;
-#if defined(CLOUD_LIGHTING) && defined(IS_IRIS)
-	if (cloudLayerAvailable()) top = cloudHeight;
-#endif
-	float stepLength = max(0.0, min(distanceToPixel, 360.0) - 8.0) / float(steps);
-	vec3 samplePoint = origin + ray * (8.0 + stepLength * 0.5);
-	vec3 stepVector = ray * stepLength;
-	float rainAlongRay = 0.0;
-	for (int i = 0; i < steps; ++i) {
-		float belowClouds = 1.0 - smoothstep(top - 26.0, top + 4.0, samplePoint.y);
-		rainAlongRay += stormRainBand(stormPhase(samplePoint.xz)) * belowClouds;
-		samplePoint += stepVector;
-	}
-	return 1.0 - exp(-rainAlongRay * stepLength * rainStrength * FOG_AMOUNT * 0.016);
+float hashRain(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
 }
-#endif
 
-#if defined(CLOUD_LIGHTING) && defined(IS_IRIS) && defined(RAIN_FOG) && SUNBEAM_SAMPLES > 0
-float sunlightInMist(vec3 origin, vec3 ray, float distanceToPixel, vec3 sun) {
-	float stepLength = max(0.0, min(distanceToPixel, 210.0) - 6.0) / float(SUNBEAM_SAMPLES);
-	vec3 samplePoint = origin + ray * (6.0 + stepLength * 0.5);
-	vec3 stepVector = ray * stepLength;
-	float litMist = 0.0;
-	for (int i = 0; i < SUNBEAM_SAMPLES; ++i) {
-		float belowClouds = 1.0 - smoothstep(cloudHeight - 22.0, cloudHeight, samplePoint.y);
-		float lowMist = 1.0 - smoothstep(8.0, 52.0, samplePoint.y - origin.y);
-		if (belowClouds * lowMist > 0.0) {
-			float transmission = cloudSunlight(samplePoint, sun);
-			litMist += smoothstep(0.22, 0.92, transmission) * belowClouds * lowMist;
-		}
-		samplePoint += stepVector;
-	}
-	float towardSun = pow(max(dot(ray, sun), 0.0), 4.0);
-	return (1.0 - exp(-litMist * stepLength * 0.009)) * mix(0.23, 1.0, towardSun);
+// Sparse world-space streaks. The same raindrop stays in place when the camera
+// rotates, falls with time and tilts in the wind. This is not a flat screen filter.
+float rainStreak(vec3 p, float scale, float seed) {
+    vec2 breeze = atrWind();
+    vec2 columns = (p.xz - breeze * p.y * 0.48 +
+                    atrWindTravel() * 6.0) * scale + seed * vec2(7.13, 13.71);
+    vec2 cell = floor(columns);
+    vec2 cellRandom = vec2(hashRain(cell + vec2(3.1, 9.7)),
+                                hashRain(cell + vec2(17.3, 4.5)));
+    vec2 local = fract(columns) - (0.15 + cellRandom * 0.70);
+
+    // A slight footprint allowance keeps thin drops from aliasing in the distance.
+    float pixelSize = min(0.11, length(fwidth(columns)) * 0.38);
+    float width = 0.014 + cellRandom.x * 0.022;
+    float core = 1.0 - smoothstep(width + pixelSize,
+                                  width * 2.8 + pixelSize, abs(local.x));
+    float fringe = 1.0 - smoothstep(width * 2.6 + pixelSize,
+                                    width * 5.0 + pixelSize, abs(local.x));
+    float alive = step(0.60 - RAIN_DENSITY * 0.20,
+                       hashRain(cell + vec2(29.7, 7.3)));
+    float speed = 8.0 + cellRandom.x * 4.0;
+    float phase = fract(p.y * (0.53 + cellRandom.y * 0.13) +
+                     frameTimeCounter * speed + cellRandom.y);
+    float head = smoothstep(0.02, 0.11, phase) *
+                 (1.0 - smoothstep(0.22, 0.44, phase));
+    float tail = smoothstep(0.00, 0.04, phase) *
+                 (1.0 - smoothstep(0.44, 0.72, phase));
+    return (core * head + fringe * tail * 0.35) * alive;
 }
-#endif
 
 void main() {
 	vec4 source = texture(colortex0, uv);
-	outColor = source;
+    outColor = source;
+#if WEATHER_DEBUG > 0
+    return;
+#endif
 #ifdef UNDERWATER_LIGHTING
-	if (isEyeInWater == 0 || isEyeInWater == 1) outColor.rgb = waterView(source.rgb);
+    if (isEyeInWater == 0 || isEyeInWater == 1) outColor.rgb = waterView(source.rgb);
 #endif
-	if (isEyeInWater != 0) return;
-	bool weatherActive = max(rainStrength, wetness) >= 0.002;
-	float cave = 0.0;
+    if (isEyeInWater != 0) return;
+    float cave = 0.0;
 #ifdef CAVE_LIGHTING
-	vec2 eyeLight = clamp(vec2(eyeBrightnessSmooth) / 240.0, 0.0, 1.0);
-	cave = caveShelter(eyeLight.y) * caveEffectStrength();
+    vec2 eyeLight = clamp(vec2(eyeBrightnessSmooth) / 240.0, 0.0, 1.0);
+    cave = caveShelter(eyeLight.y) * caveEffectStrength();
 #endif
+    bool weatherActive = max(max(atrRain(), atrWetness()), atrLightning()) >= 0.003;
 #if defined(CLOUD_LIGHTING) && defined(IS_IRIS)
-	bool cloudsAvailable = cloudLayerAvailable();
-	if (!weatherActive && !cloudsAvailable && cave <= 0.0) return;
+    bool cloudsAvailable = cloudLayerAvailable();
+    if (!weatherActive && !cloudsAvailable && cave <= 0.0) return;
 #else
-	if (!weatherActive && cave <= 0.0) return;
+    if (!weatherActive && cave <= 0.0) return;
 #endif
 
-	float depth = texture(depthtex0, uv).r;
-	vec3 position = viewPosition(uv, depth);
-	float distanceToPixel = length(position);
-	vec3 origin = weatherWorldPosition(vec3(0.0));
-	vec3 ray = mat3(gbufferModelViewInverse) * (position / max(distanceToPixel, 0.0001));
-	float daylight = weatherDaylight();
+    float day = smoothstep(-0.22, 0.22,
+                sin(float(worldTime) * 6.2831853 / 24000.0));
+    float depth = texture(depthtex0, uv).r;
+    float sceneDistance = 10000.0;
+    float surfaceViewDepth = 0.0;
+    vec3 origin = weatherWorldPosition(vec3(0.0));
+    vec3 worldAtSurface = origin;
+    if (depth < 0.99998) {
+        vec3 surfaceVS = viewPosition(uv, depth);
+        sceneDistance = length(surfaceVS);
+        surfaceViewDepth = -surfaceVS.z;
+        worldAtSurface = weatherWorldPosition(surfaceVS);
+    }
+
+#if defined(CAVE_LIGHTING) || (defined(CLOUD_LIGHTING) && defined(IS_IRIS))
+    vec3 ray = normalize(mat3(gbufferModelViewInverse) * viewPosition(uv, 0.70));
+#endif
 #if defined(CLOUD_LIGHTING) && defined(IS_IRIS)
-	vec3 sun = worldSunDirection();
-	if (cloudsAvailable) {
-		float rayLength = depth < 1.0 ? distanceToPixel : cloudDrawDistance;
-		vec4 cloud = visibleCloudLayer(origin, ray, rayLength, sun, daylight);
-		outColor.rgb = mix(outColor.rgb, cloud.rgb, cloud.a);
-	}
+    if (cloudsAvailable) {
+        vec4 cloud = visibleCloudLayer(origin, ray, sceneDistance, atrSunDirection(), weatherDaylight());
+        outColor.rgb = mix(outColor.rgb, cloud.rgb, cloud.a);
+    }
 #endif
-
 #ifdef CAVE_LIGHTING
-	if (cave > 0.0 && depth < 1.0 && distanceToPixel > 1.0) {
-		vec2 surfaceLight = eyeLight;
-		vec4 terrain = texture(colortex3, uv);
-		float terrainDepth = texture(colortex2, uv).a;
-		// Light data belongs to opaque terrain and can be behind a mob or water.
-		if (terrain.a > 0.5 && matchesTerrainDepth(position.z, terrainDepth)) {
-			surfaceLight = unpackLightLevels(terrain.g);
-		}
-		float entranceLight = daylight * smoothstep(0.10, 0.84, surfaceLight.y);
-		outColor.rgb = caveAtmosphere(outColor.rgb, origin, ray, distanceToPixel, cave,
-		                            eyeLight.x, surfaceLight.x, entranceLight);
-	}
+    if (cave > 0.0 && depth < 0.99998 && sceneDistance > 1.0) {
+        vec2 surfaceLight = eyeLight;
+        vec4 terrain = texture(colortex6, uv);
+        if (terrain.g > 0.5 && matchesTerrainDepth(-surfaceViewDepth, texture(colortex2, uv).a))
+            surfaceLight = unpackLightLevels(terrain.r);
+        float entrance = weatherDaylight() * smoothstep(0.10, 0.84, surfaceLight.y);
+        outColor.rgb = caveAtmosphere(outColor.rgb, origin, ray, sceneDistance, cave,
+                                     eyeLight.x, surfaceLight.x, entrance);
+    }
 #endif
-	if (!weatherActive) return;
+    if (!weatherActive) return;
+    float rain = atrRainAt(worldAtSurface.xz);
+    float groundWet = atrWetnessAt(worldAtSurface.xz);
 
-	vec3 weatherPosition = weatherWorldPosition(depth < 1.0 ? position : vec3(0.0));
-	Weather localWeather = weatherAt(weatherPosition.xz);
-	float rain = localWeather.rain;
-	float openSky = smoothstep(80.0, 224.0, float(eyeBrightnessSmooth.y));
+#if ROOF_DRIPS > 0 && defined(RAIN_SHELTER)
+    vec3 dripRay = normalize(mat3(gbufferModelViewInverse) * viewPosition(uv, 0.70));
+    float drips = atrRoofDrips(dripRay, sceneDistance);
+    vec3 dripColor = mix(vec3(0.17, 0.19, 0.22), vec3(0.42, 0.44, 0.46), day);
+    outColor.rgb = mix(outColor.rgb, dripColor, drips * 0.28);
+    if (depth < 0.99998) {
+        vec4 groundNormal = texture(colortex2, uv);
+        if (abs(surfaceViewDepth - groundNormal.a) < 0.10 + surfaceViewDepth * 0.002) {
+            float splash = atrDripSplash(worldAtSurface, normalize(groundNormal.rgb * 2.0 - 1.0));
+            outColor.rgb += vec3(0.055, 0.065, 0.075) * splash;
+        }
+    }
+#endif
 
 #ifdef RAIN_COLOR_GRADE
-	float luminosity = dot(outColor.rgb, vec3(0.2126, 0.7152, 0.0722));
-	outColor.rgb = mix(outColor.rgb, vec3(luminosity), rain * 0.12);
-	outColor.rgb *= mix(vec3(1.0), vec3(0.98, 0.99, 1.01), rain * 0.55);
-#ifdef STORM_FRONTS
-	if (depth < 1.0) {
-		float opening = (rainStrength - rain) * daylight * openSky;
-		outColor.rgb *= mix(vec3(1.0), vec3(1.12, 1.09, 1.03), opening);
-	}
+	float greyscale = dot(outColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+    outColor.rgb = mix(outColor.rgb, vec3(greyscale), rain * 0.115);
+    outColor.rgb *= mix(vec3(1.0), vec3(0.978, 0.983, 0.987), rain);
+    // Darken evenly, retaining Minecraft colors and the glow from local lights.
+    outColor.rgb *= 1.0 - rain * 0.032;
 #endif
+
+#ifdef CLEARING_SKY
+    float warmSun = smoothstep(0.0, 0.15, atrSunDirection().y);
+    float outdoor = smoothstep(0.25, 0.85, float(eyeBrightnessSmooth.y) / 240.0);
+    outColor.rgb *= mix(vec3(1.0), vec3(1.035, 1.009, 0.987),
+                        atrClearing() * warmSun * day * outdoor);
 #endif
 
 #ifdef RAIN_FOG
-	vec3 greyMist = mix(vec3(0.060, 0.073, 0.091), vec3(0.38, 0.42, 0.45), daylight);
-#ifdef STORM_FRONTS
-	if (rainStrength > 0.002 && FOG_AMOUNT > 0.0 && openSky > 0.0 && distanceToPixel > 8.0) {
-		float curtain = stormCurtain(origin, ray, distanceToPixel);
-		vec3 curtainColor = mix(fogColor, greyMist, 0.78);
-		outColor.rgb = mix(outColor.rgb, curtainColor, curtain * openSky * 0.84);
-	}
-#else
 	if (depth < 0.99998) {
-		float intensity = clamp(rain * 0.95 + localWeather.wet * 0.14, 0.0, 1.0);
-		// Exponential mist, mainly in the middle and far distance.
-		float density = (0.009 + rain * 0.012) * FOG_AMOUNT;
-		float fog = 1.0 - exp(-max(0.0, distanceToPixel - 8.0) * density);
-		fog *= intensity;
-		fog = clamp(fog, 0.0, 0.74);
-		vec3 mistColor = mix(fogColor, greyMist, rain * 0.75);
+        // Integrate world-height density along the sight line. Climbing changes
+        // the view through the mist, rather than moving the mist with the eye.
+        float startHeight = clamp((cameraPosition.y - MIST_HEIGHT) / 24.0, -8.0, 8.0);
+        float endHeight = clamp((worldAtSurface.y - MIST_HEIGHT) / 24.0, -8.0, 8.0);
+        float heightDelta = endHeight - startHeight;
+        float lowLying = abs(heightDelta) < 0.001 ? exp(-startHeight) :
+                         (exp(-startHeight) - exp(-endHeight)) / heightDelta;
+        float skyAccess = smoothstep(0.10, 0.65, float(eyeBrightnessSmooth.y) / 240.0);
+        float density = (0.006 + rain * 0.014) * FOG_AMOUNT *
+                        (0.35 + min(lowLying, 2.5) * 0.65) *
+                        (1.0 + atrThunder() * 0.45) * skyAccess * atrBiomeMistScale();
+        float fog = 1.0 - exp(-max(0.0, sceneDistance - 5.0) * density);
+        fog *= clamp(rain + groundWet * atrLingeringMist(), 0.0, 1.0);
+        fog = min(fog, 0.76);
+        vec3 stormFog = mix(vec3(0.056, 0.068, 0.084),
+                            vec3(0.37, 0.405, 0.418), day);
+        vec3 mistColor = mix(fogColor, stormFog, rain * 0.79);
+        mistColor *= atrBiomeFogTint();
+        mistColor += vec3(0.16, 0.19, 0.25) * atrLightning();
+        outColor.rgb = mix(outColor.rgb, mistColor, fog);
 #ifdef POST_STORM_CLEARING
-		fog *= smoothstep(0.0, 0.30, rain);
+        float wake = atrPostClearingAt(worldAtSurface.xz);
+        float lowMist = 1.0 - smoothstep(1.0, 10.0, worldAtSurface.y - origin.y);
+        float distanceFade = 1.0 - exp(-max(0.0, sceneDistance - 6.0) * 0.035);
+        vec3 warmMist = mix(fogColor, vec3(0.75, 0.72, 0.64), weatherDaylight() * 0.55);
+        outColor.rgb = mix(outColor.rgb, warmMist, 0.34 * wake * lowMist * distanceFade * FOG_AMOUNT * skyAccess);
 #endif
-		outColor.rgb = mix(outColor.rgb, mistColor, fog);
-	}
+    }
 #endif
 
-#ifdef POST_STORM_CLEARING
-	float clearing = postStormStrength(localWeather);
-	if (depth < 0.99998 && clearing > 0.0) {
-		// Use a low layer relative to the camera so the effect works at any terrain altitude.
-		float height = dot(position, normalize(gbufferModelView[1].xyz));
-		float lowLayer = 1.0 - smoothstep(1.0, 10.0, height);
-		float distanceFade = 1.0 - exp(-max(0.0, distanceToPixel - 6.0) * 0.035);
-		float opacity = 0.34 * clearing * FOG_AMOUNT * openSky * lowLayer * distanceFade;
-		vec3 clearingMist = mix(fogColor, vec3(0.75, 0.72, 0.64), daylight * 0.55);
-		outColor.rgb = mix(outColor.rgb, clearingMist, opacity);
-	}
+#ifdef DISTANT_RAIN
+    vec3 curtainDirection = normalize(mat3(gbufferModelViewInverse) * viewPosition(uv, 0.70));
+    vec4 curtain = atrRainCurtain(curtainDirection, sceneDistance,
+                                 float(eyeBrightnessSmooth.y) / 240.0);
+    outColor.rgb = mix(outColor.rgb, curtain.rgb, curtain.a);
 #endif
 
-#if defined(CLOUD_LIGHTING) && defined(IS_IRIS) && SUNBEAM_SAMPLES > 0
-	float sunlight = directDaylight(sun);
-	if (cloudsAvailable && sunlight > 0.0 && FOG_AMOUNT > 0.0 && openSky > 0.0 && distanceToPixel > 6.0) {
-		float haze = max(wetness, rainStrength * 0.55);
-		float beamDistance = depth < 1.0 ? distanceToPixel : max(distanceToPixel, 210.0);
-		float beams = sunlightInMist(origin, ray, beamDistance, sun) * sunlight * haze * openSky * FOG_AMOUNT;
-		outColor.rgb += vec3(1.0, 0.75, 0.43) * (1.0 - clamp(outColor.rgb, 0.0, 1.0)) * (0.65 * beams);
-	}
+#if RAIN_DETAIL > 0
+    // This is gated by the viewer's skylight: avoid drawing false rain in caves.
+    // Snowy biomes keep the vanilla snow shader instead of receiving rain streaks.
+    float skyAccess = smoothstep(0.30, 0.78,
+                                  float(eyeBrightnessSmooth.y) / 240.0);
+    skyAccess = atrExposure(cameraPosition, float(eyeBrightnessSmooth.y) / 240.0);
+    float rainVisibility = smoothstep(0.08, 0.85, atrRainAt(cameraPosition.xz)) * skyAccess;
+    if (rainVisibility > 0.002 && biome_precipitation == 1) {
+        vec3 dirVS = normalize(viewPosition(uv, 0.70));
+        vec3 dirWS = normalize(mat3(gbufferModelViewInverse) * dirVS);
+        float droplets = 0.0;
+
+        if (sceneDistance > 3.9)
+            droplets += rainStreak(cameraPosition + dirWS * 3.8, 2.3, 1.0) * 0.28;
+        if (sceneDistance > 8.5)
+            droplets += rainStreak(cameraPosition + dirWS * 8.4, 3.0, 2.0) * 0.18;
+#if RAIN_DETAIL >= 2
+        if (sceneDistance > 16.5)
+            droplets += rainStreak(cameraPosition + dirWS * 16.4, 4.0, 3.0) * 0.12;
 #endif
+#if RAIN_DETAIL >= 3
+        if (sceneDistance > 29.5)
+            droplets += rainStreak(cameraPosition + dirWS * 29.4, 5.2, 4.0) * 0.08;
+#endif
+        float opacity = clamp(droplets * rainVisibility *
+                             RAIN_STREAK_BRIGHTNESS, 0.0, 0.22);
+        vec3 rainTint = mix(vec3(0.30, 0.31, 0.33),
+                            vec3(0.54, 0.55, 0.56), day);
+        vec3 streakColor = rainTint * (0.92 + droplets * 0.20);
+        outColor.rgb = mix(outColor.rgb, streakColor, opacity);
+    }
 #endif
 }
