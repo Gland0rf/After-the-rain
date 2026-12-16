@@ -7,6 +7,9 @@
 #define REFLECTION_INTENSITY 0.85 // [0.40 0.60 0.85 1.00] Strength of reflections
 #define RAIN_RIPPLES // Animated ripple rings on puddle surfaces
 
+#include "/lib/weather.glsl"
+#include "/lib/cloud_lighting.glsl"
+
 #if REFLECTION_QUALITY == 0
     const int SSR_STEPS = 0;
 #elif REFLECTION_QUALITY == 1
@@ -24,12 +27,8 @@ uniform sampler2D depthtex1;
 
 uniform mat4 gbufferProjection;
 uniform mat4 gbufferProjectionInverse;
-uniform mat4 gbufferModelView;
-uniform mat4 gbufferModelViewInverse;
-uniform vec3 cameraPosition;
 uniform vec3 skyColor;
-uniform float rainStrength;
-uniform float frameTimeCounter;
+uniform vec3 fogColor;
 
 in vec2 uv;
 layout(location = 0) out vec4 outColor;
@@ -118,18 +117,19 @@ void main() {
 	if (reflective < 0.015) return;
 
 	vec3 normalVS = normalize(mat3(gbufferModelView) * normalWS);
-	vec3 worldPos = (gbufferModelViewInverse * vec4(posVS, 1.0)).xyz + cameraPosition;
+	vec3 worldPos = weatherWorldPosition(posVS);
+	Weather localWeather = weatherAt(worldPos.xz);
 
 #ifdef RAIN_RIPPLES
 	float ring = 0.0;
-	if (puddle > 0.04 && rainStrength > 0.01) {
+	if (puddle > 0.04 && localWeather.rain > 0.01) {
 		float baseRing = rainRing(worldPos.xz);
-		ring = baseRing * rainStrength * puddle;
+		ring = baseRing * localWeather.rain * puddle;
 		// Ripple normal movement should be subtle
 		float rx = rainRing(worldPos.xz + vec2(0.018, 0.0));
 		float ry = rainRing(worldPos.xz + vec2(0.0, 0.018));
 		normalWS = normalize(normalWS + vec3((rx - baseRing) * 0.18,
-											0.0, (ry - baseRing) * 0.18) * puddle * rainStrength);
+											0.0, (ry - baseRing) * 0.18) * puddle * localWeather.rain);
 		normalVS = normalize(mat3(gbufferModelView) * normalWS);
 	}
 #else
@@ -147,6 +147,24 @@ void main() {
 
     vec3 skyFallback = clamp(skyColor * vec3(0.74, 0.81, 0.94) +
                              vec3(0.04, 0.052, 0.075), 0.0, 1.0);
+    vec3 reflection = reflect(-viewDir, normalVS);
+#ifdef POST_STORM_CLEARING
+    float clearing = postStormStrength(localWeather) * weatherDaylight();
+    if (clearing > 0.0 && puddle > 0.0) {
+        float up = dot(reflection, normalize(gbufferModelView[1].xyz));
+        vec3 reflectedSky = weatherSkyGradient(fogColor, skyColor, up);
+        float skyWeight = clearing * smoothstep(0.02, 0.35, puddle);
+        skyFallback = mix(skyFallback, warmClearingSky(reflectedSky, up), skyWeight);
+    }
+#endif
+#if defined(CLOUD_LIGHTING) && defined(IS_IRIS)
+    if (puddle > 0.065 && cloudLayerAvailable() && isEyeInWater == 0) {
+        vec3 worldReflection = mat3(gbufferModelViewInverse) * reflection;
+        vec4 cloud = visibleCloudLayer(worldPos, worldReflection, cloudDrawDistance,
+                                       worldSunDirection(), weatherDaylight());
+        skyFallback = mix(skyFallback, cloud.rgb, cloud.a);
+    }
+#endif
     float confidence = 0.0;
     vec3 visibleReflection = vec3(0.0);
     // Trace expensive SSR rays only on actual puddles (not wet walls).
